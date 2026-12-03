@@ -74,6 +74,22 @@ const COARSE_GRID = { lat: { from: 16, step: 2.5, count: 18 }, lon: { from: -170
 const MOISTURE_CACHE_SECONDS = 21600;
 const MOISTURE_STALE_SECONDS = 172800;
 
+// Wind overlay: the current 10 m wind on one grid over the West and the eastern Pacific, so the page
+// never has to spend a visitor's own Open-Meteo limit (about 120 calls a map) just to draw it. One
+// Open-Meteo request from here first (fast); NOAA's GFS from UCAR's THREDDS server if that fails
+// (unlimited but slow, 30 s or more). Rows run south to north, west to east, in mph.
+// The grid reaches past the Overview at every window shape (about 150-97 W, 17-58 N on a tall phone).
+// 414 points: Open-Meteo counts each one against its free 600-a-minute limit, so one request stays well under it.
+const WIND_GRID = { lat: { from: 16, step: 2.5, count: 18 }, lon: { from: -160, step: 3, count: 23 } };
+const WIND_GFS_URL = 'https://thredds.ucar.edu/thredds/ncss/grid/grib/NCEP/GFS/Global_0p25deg/Best' +
+  '?var=u-component_of_wind_height_above_ground&var=v-component_of_wind_height_above_ground&vertCoord=10' +
+  '&north=60&south=16&west=200&east=266&horizStride=2&accept=netcdf3';
+const WIND_OPEN_METEO_TIMEOUT_MS = 10000;
+const WIND_GFS_TIMEOUT_MS = 45000;
+const WIND_CACHE_SECONDS = 3600;     // current wind, refreshed hourly
+const WIND_STALE_SECONDS = 172800;   // the last good grid, served for two days if both sources fail
+const MPS_TO_MPH = 2.23694;
+
 const API = 'https://api.open-meteo.com/v1/forecast';
 const UNITS = '&precipitation_unit=inch&temperature_unit=fahrenheit&timezone=America%2FLos_Angeles';
 
@@ -86,18 +102,38 @@ export function forecastJSON(request, ctx){
 export function weatherJSON(request, ctx){
   return cached(request, ctx, '/elnino-weather.json', WEATHER_CACHE_SECONDS, STALE_SECONDS, async () => JSON.stringify(await buildWeather()));
 }
+// Wind serves stale-while-revalidate: past its hour it still answers at once with the last grid and
+// rebuilds in the background, so a slow source never makes a visitor wait.
+export function windJSON(request, ctx){
+  return cached(request, ctx, '/elnino-wind.json', WIND_CACHE_SECONDS, WIND_STALE_SECONDS, async () => JSON.stringify(await buildWind()),
+    'application/json; charset=utf-8', true);
+}
 export function moistureJSON(request, ctx){
   // text/plain so Cloudflare compresses it; the page reads it as bytes
   return cached(request, ctx, '/elnino-moisture.bin', MOISTURE_CACHE_SECONDS, MOISTURE_STALE_SECONDS, buildMoisture, 'text/plain; charset=x-user-defined');
 }
 
-// Serves the cached copy, or rebuilds it. If a rebuild fails, serves the last good copy.
-async function cached(request, ctx, path, seconds, staleSeconds, build, type = 'application/json; charset=utf-8'){
+// Serves the cached copy, or rebuilds it. If a rebuild fails, serves the last good copy. With
+// `revalidate`, an expired copy is served straight away while the rebuild runs in the background.
+async function cached(request, ctx, path, seconds, staleSeconds, build, type = 'application/json; charset=utf-8', revalidate = false){
   const cache = caches.default;
   const key = new Request(new URL(path, request.url).toString());
   const staleKey = new Request(new URL(path + '?stale', request.url).toString());
   const hit = await cache.match(key);
   if(hit) return hit;
+  const store = (body) => Promise.all([
+    cache.put(key, respond(body, 200, 'public, max-age=' + seconds, type)),
+    cache.put(staleKey, respond(body, 200, 'public, max-age=' + staleSeconds, type))
+  ]);
+  if(revalidate){
+    const stale = await cache.match(staleKey);
+    if(stale){
+      // Hold the fresh key for a few minutes so concurrent visitors don't all start a rebuild.
+      ctx.waitUntil(cache.put(key, respond(await stale.clone().arrayBuffer(), 200, 'public, max-age=300', type))
+        .then(() => build()).then(store).catch(() => {}));
+      return respond(await stale.arrayBuffer(), 200, 'no-store', type);
+    }
+  }
   let body;
   try {
     body = await build();
@@ -106,12 +142,8 @@ async function cached(request, ctx, path, seconds, staleSeconds, build, type = '
     if(stale) return respond(await stale.arrayBuffer(), 200, 'no-store', type);
     return respond(JSON.stringify({ error: 'forecast unavailable' }), 502, 'no-store');
   }
-  const res = respond(body, 200, 'public, max-age=' + seconds, type);
-  ctx.waitUntil(Promise.all([
-    cache.put(key, res.clone()),
-    cache.put(staleKey, respond(body, 200, 'public, max-age=' + staleSeconds, type))
-  ]));
-  return res;
+  ctx.waitUntil(store(body));
+  return respond(body, 200, 'public, max-age=' + seconds, type);
 }
 
 function respond(body, status, cacheControl, type = 'application/json; charset=utf-8'){
@@ -250,6 +282,56 @@ async function coarseMoisture(){
     bytes[f * points.length + i] = Math.min(255, Math.round((p.hourly.total_column_integrated_water_vapour[f] || 0) * MOISTURE_SCALE));
   }));
   return { bytes, header: { start: times[0] + ':00Z', stepHours: 6, frames: times.length, lat, lon } };
+}
+
+export async function buildWind(){
+  const grid = await openMeteoWind().catch(gfsWind);
+  const finite = (list) => list.length && list.every(Number.isFinite);
+  if(!finite(grid.east) || !finite(grid.north)) throw new Error('wind grid has gaps');
+  return { updated: new Date().toISOString(), ...grid };
+}
+
+async function openMeteoWind(){
+  const { lat, lon } = WIND_GRID;
+  const lats = [], lons = [];
+  for(let r = 0; r < lat.count; r++){
+    for(let c = 0; c < lon.count; c++){ lats.push(lat.from + r * lat.step); lons.push(lon.from + c * lon.step); }
+  }
+  const res = await fetch(API + '?latitude=' + lats.join(',') + '&longitude=' + lons.join(',') +
+    '&current=wind_speed_10m,wind_direction_10m&wind_speed_unit=mph', { signal: AbortSignal.timeout(WIND_OPEN_METEO_TIMEOUT_MS) });
+  if(!res.ok) throw new Error('Open-Meteo ' + res.status);
+  const data = await res.json();
+  const points = Array.isArray(data) ? data : [data];
+  if(points.length !== lats.length) throw new Error('Open-Meteo wind: ' + points.length + ' points');
+  const east = [], north = [];
+  points.forEach((p) => {
+    const mph = p.current.wind_speed_10m, to = ((p.current.wind_direction_10m + 180) % 360) * Math.PI / 180; // where it's blowing
+    east.push(round(Math.sin(to) * mph)); north.push(round(Math.cos(to) * mph));
+  });
+  return { source: 'open-meteo', lat, lon, east, north };
+}
+
+async function gfsWind(){
+  const hour = new Date().toISOString().slice(0, 13) + ':00:00Z';
+  const res = await fetch(WIND_GFS_URL + '&time=' + hour, { signal: AbortSignal.timeout(WIND_GFS_TIMEOUT_MS) });
+  if(!res.ok) throw new Error('THREDDS ' + res.status);
+  const file = readNetCDF(await res.arrayBuffer());
+  const find = (start) => file.variables.find((v) => v.name.startsWith(start));
+  const lats = values(file, find('latitude')), lons = values(file, find('longitude'));
+  const u = find('u-component'), v = find('v-component');
+  const rows = lats.length, cols = lons.length, southFirst = lats[0] < lats[rows - 1];
+  const east = [], north = [];
+  for(let r = 0; r < rows; r++){
+    const row = southFirst ? r : rows - 1 - r; // rows go out south to north
+    for(let c = 0; c < cols; c++){
+      const at = (row * cols + c) * 4;
+      east.push(round(file.view.getFloat32(u.begin + at) * MPS_TO_MPH));
+      north.push(round(file.view.getFloat32(v.begin + at) * MPS_TO_MPH));
+    }
+  }
+  return { source: 'gfs',
+    lat: { from: Math.min(lats[0], lats[rows - 1]), step: Math.abs(lats[1] - lats[0]), count: rows },
+    lon: { from: lons[0] - 360, step: lons[1] - lons[0], count: cols }, east, north };
 }
 
 async function mostRain(towns){

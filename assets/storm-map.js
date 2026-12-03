@@ -762,17 +762,113 @@
       legendRAF = requestAnimationFrame(frameLoop);
     })();
   }
+  // Where the wind comes from, most durable first:
+  //  1. The Worker's grid over the whole West (/elnino-wind.json, see windJSON in worker/elnino.js): one
+  //     cached copy for every visitor, so drawing the flow never spends this visitor's Open-Meteo limit.
+  //  2. This page's own Open-Meteo sample of the view, to sharpen zoomed-in views, and the fallback when
+  //     the Worker can't be reached (as in the local preview).
+  //  3. The last good grid this browser saw (kept two days).
+  // Whatever fails, the flow keeps the best data it already has, and while it has nothing fresh it
+  // tries again on a backoff, so a bad minute (a 429, a timeout, an error body) never leaves it blank.
+  var WIND_STORE = 'storm-wind';
+  var WIND_STORE_HOURS = 48;
+  var WIND_TIMEOUT_MS = 8000;
+  var WIND_REGION_MINUTES = 30;       // re-read the Worker's grid this often while Wind is on
+  var WIND_DETAIL_SPAN = 6;           // degrees wide: narrower views also get the page's own finer sample
+  var WIND_RETRY_MS = [4000, 15000, 60000, 180000];
+  var regionWind = null, regionWindAt = 0, regionWindLoading = null, windRetry = 0, windRetryTimer = null;
+
+  function windJSON(url){
+    var timer, timeout = new Promise(function(_, fail){ timer = setTimeout(function(){ fail(new Error('timeout')); }, WIND_TIMEOUT_MS); });
+    var request = fetch(url).then(function(res){ if(!res.ok) throw new Error(url + ' ' + res.status); return res.json(); });
+    return Promise.race([request, timeout]).finally(function(){ clearTimeout(timer); });
+  }
+  function finiteGrid(d){
+    if(!d || d.east.length !== d.cols * d.rows || d.north.length !== d.east.length) return false;
+    for(var i = 0; i < d.east.length; i++) if(!isFinite(d.east[i]) || !isFinite(d.north[i])) return false;
+    return true;
+  }
+  // The Worker's grid has a value at each lat/lon point; sampleWind() reads cell centers, so the grid's
+  // edges sit half a step outside its first and last points.
+  function regionGrid(raw, kind){
+    var lat = raw.lat, lon = raw.lon;
+    var d = { kind: kind, w: lon.from - lon.step / 2, e: lon.from + (lon.count - 0.5) * lon.step,
+      s: lat.from - lat.step / 2, n: lat.from + (lat.count - 0.5) * lat.step, cols: lon.count, rows: lat.count,
+      east: Float32Array.from(raw.east), north: Float32Array.from(raw.north) };
+    return finiteGrid(d) ? d : null;
+  }
+  function savedWind(){
+    try {
+      var saved = JSON.parse(localStorage.getItem(WIND_STORE));
+      if(!saved || Date.now() - saved.at > WIND_STORE_HOURS * 3600000) return null;
+      return regionGrid(saved.raw, 'saved');
+    } catch(e){ return null; }
+  }
+  function refreshRegionWind(){
+    if(regionWind && Date.now() - regionWindAt < WIND_REGION_MINUTES * 60000) return Promise.resolve(regionWind);
+    if(!regionWindLoading){
+      regionWindLoading = windJSON('/elnino-wind.json').then(function(raw){
+        var grid = regionGrid(raw, 'region');
+        if(!grid) throw new Error('bad wind grid');
+        regionWind = grid; regionWindAt = Date.now();
+        try { localStorage.setItem(WIND_STORE, JSON.stringify({ at: Date.now(), raw: raw })); } catch(e){}
+        return grid;
+      }).finally(function(){ regionWindLoading = null; });
+    }
+    return regionWindLoading;
+  }
+  function viewBounds(){
+    var b = map.getBounds();
+    return { w: b.getWest(), e: b.getEast(), s: b.getSouth(), n: b.getNorth() };
+  }
+  function covers(d, v){ return d && v.w >= d.w && v.e <= d.e && v.s >= d.s && v.n <= d.n; }
+  // A shared grid is good to draw from when it reaches most of the view: past its edges the field
+  // holds the edge values (see sampleWind), which reads fine at the far fringe of the ocean.
+  function reaches(d, v){
+    if(!d) return false;
+    var x = Math.max(0, Math.min(v.e, d.e) - Math.max(v.w, d.w)), y = Math.max(0, Math.min(v.n, d.n) - Math.max(v.s, d.s));
+    return x * y >= 0.6 * (v.e - v.w) * (v.n - v.s);
+  }
+  function useWind(d){
+    windData = d;
+    buildField();
+    resetParticles();
+    runWind();
+    if(d.kind !== 'saved'){ windRetry = 0; clearTimeout(windRetryTimer); windRetryTimer = null; }
+  }
+  function retryWind(){
+    if(windRetryTimer || shown() !== 'wind') return;
+    var wait = WIND_RETRY_MS[Math.min(windRetry, WIND_RETRY_MS.length - 1)];
+    windRetry++;
+    windRetryTimer = setTimeout(function(){ windRetryTimer = null; loadWind(); }, wait);
+  }
   function loadWind(){
     if(shown() !== 'wind') return;
-    var b = map.getBounds(), vw = b.getWest(), ve = b.getEast(), vs = b.getSouth(), vn = b.getNorth();
-    // Still inside the area already fetched, at a similar scale: just rebuild the field.
+    var v = viewBounds();
+    var wide = v.e - v.w >= WIND_DETAIL_SPAN;
+    // Draw straight away from whatever already covers the view: this view's own sample (at a similar
+    // scale), else the Worker's grid, else the saved one.
     var d = windData;
-    if(d && vw >= d.w && ve <= d.e && vs >= d.s && vn <= d.n && (ve - vw) > (d.e - d.w) * 0.4){
-      buildField(); resetParticles(); runWind(); return;
-    }
-    var mx = (ve - vw) * WIND_MARGIN, my = (vn - vs) * WIND_MARGIN;
-    var w = vw - mx, e = ve + mx, so = Math.max(-85, vs - my), n = Math.min(85, vn + my);
-    var key = [w, so, e, n].map(function(v){ return v.toFixed(2); }).join(',');
+    if(d && d.kind === 'detail' && covers(d, v) && (v.e - v.w) > (d.e - d.w) * 0.4) useWind(d);
+    else if(reaches(regionWind, v)) useWind(regionWind);
+    else { var saved = savedWind(); if(reaches(saved, v)) useWind(saved); else if(!reaches(d, v)) windData = null; }
+    // Then freshen it: the Worker's grid, and the page's own sample when zoomed in or outside the grid.
+    refreshRegionWind().then(function(grid){
+      var now = viewBounds();
+      if(shown() === 'wind' && reaches(grid, now) && (!windData || windData.kind !== 'detail' || !covers(windData, now))) useWind(grid);
+    }).catch(function(){
+      if(shown() === 'wind' && !wide) return; // zoomed in: the page's own sample below covers it
+      loadViewWind(viewBounds(), true);
+    }).finally(function(){
+      if(!windData || windData.kind === 'saved') retryWind();
+    });
+    if(!wide || (regionWind && !reaches(regionWind, v))) loadViewWind(v, false); // sharper detail when zoomed in
+  }
+  // This page's own sample of the view from Open-Meteo: a grid over the view plus a margin.
+  function loadViewWind(v, fallback){
+    var mx = (v.e - v.w) * WIND_MARGIN, my = (v.n - v.s) * WIND_MARGIN;
+    var w = v.w - mx, e = v.e + mx, so = Math.max(-85, v.s - my), n = Math.min(85, v.n + my);
+    var key = [w, so, e, n].map(function(x){ return x.toFixed(2); }).join(',');
     if(key === windKey) return; // already on its way
     windKey = key;
     var cols = WIND_GRID[0], rows = WIND_GRID[1], pts = [];
@@ -785,9 +881,10 @@
       '?latitude=' + pts.map(function(p){ return p[1].toFixed(3); }).join(',') +
       '&longitude=' + pts.map(function(p){ return p[0].toFixed(3); }).join(',') +
       '&current=wind_speed_10m,wind_direction_10m&wind_speed_unit=mph';
-    fetch(url).then(function(res){ return res.json(); }).then(function(data){
+    windJSON(url).then(function(data){
       if(key !== windKey) return;
       var list = Array.isArray(data) ? data : [data];
+      if(list.length !== pts.length) throw new Error('wind: ' + list.length + ' points');
       var east = new Float32Array(list.length), north = new Float32Array(list.length);
       list.forEach(function(z, i){
         var mph = z.current.wind_speed_10m || 0;
@@ -795,11 +892,13 @@
         east[i] = Math.sin(to) * mph;
         north[i] = Math.cos(to) * mph;
       });
-      windData = { w: w, e: e, s: so, n: n, cols: cols, rows: rows, east: east, north: north };
-      buildField();
-      resetParticles();
-      runWind();
-    }).catch(function(){ windKey = null; });
+      var grid = { kind: 'detail', w: w, e: e, s: so, n: n, cols: cols, rows: rows, east: east, north: north };
+      if(!finiteGrid(grid)) throw new Error('wind grid has gaps');
+      if(shown() === 'wind') useWind(grid);
+    }).catch(function(){
+      if(key === windKey) windKey = null; // so the next try can ask again
+      if(fallback || !windData || windData.kind === 'saved') retryWind();
+    });
   }
   // While the map moves, the trails would smear, so they hide and pick up again once it settles.
   map.on('movestart', function(){
